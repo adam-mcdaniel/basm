@@ -212,7 +212,7 @@ These instructions simply work by assigning registers to fixed tape locations, a
 As an example, the `add` instruction is implemented like this:
 
 > [!TIP]
-> `SRC` and `DEST` are the locations of the two values being added, respectively.
+> `SRC` and `DEST` are the locations of the two values being added.
 > This algorithm performs the operation `DEST = DEST + SRC`.
 > `temp0` is a temporary register, reserved by the assembler.
 
