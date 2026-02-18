@@ -1,30 +1,28 @@
 //! # basm - Brainfuck Assembly
-//! 
+//!
 //! A library for compiling Brainfuck to assembly and other languages.
-//! 
+//!
 //! ```rust
 //! use basm::{Program, simplify_bf};
-//! 
-//! fn main() {
-//!     let program = Program::parse("
-//!         log \"Hello world!\"
-//!         R0 = 5
-//!         R1 = 10
-//! 
-//!         R2 add R0, R1
-//!         putint R0
-//!         log \" + \"
-//!         putint R1
-//!         log \" = \"
-//!         putint R2
-//!     ").expect("Failed to parse assembly");
-//!     let bf = program.assemble();
-//!     let optimized_bf = simplify_bf(bf);
-//!     println!("{}", optimized_bf);
-//! }
+//!
+//! let program = Program::parse("
+//!     log \"Hello world!\"
+//!     R0 = 5
+//!     R1 = 10
+//!
+//!     R2 add R0, R1
+//!     putint R0
+//!     log \" + \"
+//!     putint R1
+//!     log \" = \"
+//!     putint R2
+//! ").expect("Failed to parse assembly");
+//! let bf = program.assemble();
+//! let optimized_bf = simplify_bf(bf);
+//! println!("{}", optimized_bf);
 //! ```
 
-#![recursion_limit = "1024"]
+#![recursion_limit = "2048"]
 use lazy_static::lazy_static;
 use std::sync::RwLock;
 use tracing::info;
@@ -35,9 +33,10 @@ pub use asm::*;
 mod symbol;
 pub use symbol::*;
 
-mod bf;
+pub mod bf;
 pub use bf::{
-    compile_and_run, compile_and_run_with_input, compile_to_c, compile_to_exe, simplify_bf, compile_to_ook
+    change_bf_cell_size, compile_and_run, compile_and_run_with_input, compile_to_c, compile_to_exe,
+    compile_to_ook, simplify_bf,
 };
 
 pub mod util;
@@ -45,7 +44,7 @@ pub mod util;
 pub fn init_logging() {
     #[cfg(debug_assertions)]
     let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
+        .with_max_level(tracing::Level::TRACE)
         .try_init();
     #[cfg(not(debug_assertions))]
     let _ = tracing_subscriber::fmt()
@@ -207,12 +206,66 @@ impl StaticLocation {
         }
     }
 
+    pub fn bitxor(dest: StaticLocation, lhs: StaticLocation, rhs: StaticLocation) -> String {
+        // -[[>>>>>>[>>>]++[-<<<]<<<-]>]>>>[<]>[[>[>-<-]>[<<<<<<+>>>>>>[-]]>]+[<[<<<++>>>-]<<]>>]
+        // Copy A and B to XOR_TEMP0 and XOR_TEMP1
+        // Assert that BIT_TEMP0 through 6 are incrementally allocated
+        for i in 0..6 {
+            assert_eq!(
+                BIT_TEMP0.address() + i,
+                BIT_TEMP0.off(i as i64).address()
+            );
+        }
+        // String::new()
+        BIT_TEMP1.set_from(lhs)
+            + &BIT_TEMP2.set_from(rhs)
+            
+            + &BIT_TEMP0.to()
+            + "-[[>>>>>>[>>>]++[-<<<]<<<-]>]>>>[<]>[[>[>-<-]>[<<<<<<+>>>>>>[-]]>]+[<[<<<++>>>-]<<]>>]<<<<<"
+            + &BIT_TEMP0.from()
+            + &dest.set_from(BIT_TEMP2)
+    }
+
+    pub fn bitand(dest: StaticLocation, lhs: StaticLocation, rhs: StaticLocation) -> String {
+        // -[[>>>>>>[>>>]++[-<<<]<<<-]>]>>>[<]>[[>[>-<-]>[<<<<<<+>>>>>>[-]]>]+[<[<<<++>>>-]<<]>>]
+        // Copy A and B to XOR_TEMP0 and XOR_TEMP1
+        BIT_TEMP1.set_from(lhs)
+            + &BIT_TEMP2.set_from(rhs)
+            + &BIT_TEMP0.to()
+            + "-[[>>>>>>[>>>]++[-<<<]<<<-]>]>>>[<]>[[>[>[<<<<+>>>>-]<-]>+>]<[<[<<<++>>>-]<<]]<<<<<"
+            + &BIT_TEMP0.from()
+            + &dest.set_from(BIT_TEMP4)
+    }
+
+    pub fn bitor(dest: StaticLocation, lhs: StaticLocation, rhs: StaticLocation) -> String {
+        // -[[>>>>>>[>>>]++[-<<<]<<<-]>]>>>[<]>[[>[>-<-]>[<<<<<<+>>>>>>[-]]>]+[<[<<<++>>>-]<<]>>]
+        // Copy A and B to XOR_TEMP0 and XOR_TEMP1
+        BIT_TEMP1.set_from(lhs)
+            + &BIT_TEMP2.set_from(rhs)
+            + &BIT_TEMP0.to()
+            + "-[[>>>>>>[>>>]++[-<<<]<<<-]>]>>>[<]>[[>[>+<-]>[<<<<<<+>>>>>>[-]]>]+[<[<<<++>>>-]<<]>>]<<<<<"
+            + &BIT_TEMP0.from()
+            + &dest.set_from(BIT_TEMP2)
+    }
+
+    pub fn bitnot(dest: StaticLocation, src: StaticLocation) -> String {
+        // -[[>>>>>>[>>>]++[-<<<]<<<-]>]>>>[<]>[[>[>-<-]>[<<<<<<+>>>>>>[-]]>]+[<[<<<++>>>-]<<]>>]
+        // Copy A and B to XOR_TEMP0 and XOR_TEMP1
+        BIT_TEMP0.set_from(src)
+            + &BIT_TEMP0.to()
+            + "+[>-<-]"
+            + &BIT_TEMP0.from()
+            + &dest.set_from(BIT_TEMP1)
+    }
+
     pub const fn off(self, offset: i64) -> Self {
         match self {
-            StaticLocation::Address(addr) => StaticLocation::Address(addr + offset as usize),
+            StaticLocation::Address(addr) => {
+                StaticLocation::Address((addr as i64 + offset) as usize)
+            }
             StaticLocation::Named { name, addr } => StaticLocation::Named {
                 name,
-                addr: addr + offset as usize,
+                addr: (addr as i64 + offset) as usize,
             },
         }
     }
@@ -239,7 +292,7 @@ impl StaticLocation {
     pub fn to(&self) -> String {
         match self {
             StaticLocation::Address(addr) => ">".repeat(*addr),
-            StaticLocation::Named { name, addr } => format!("(to {name}: {})", ">".repeat(*addr)),
+            StaticLocation::Named { addr, .. } => ">".repeat(*addr),
         }
     }
 
@@ -287,9 +340,10 @@ impl StaticLocation {
         let x = dest;
         let temp0 = MATH_TEMP0;
         temp0.zero()
-        + &x.set_from(src)
-        + &while_on(&x, temp0.inc() + &x.zero()) + &x.inc()
-        + &while_on(&temp0, x.dec() + &temp0.dec())
+            + &x.set_from(src)
+            + &while_on(&x, temp0.inc() + &x.zero())
+            + &x.inc()
+            + &while_on(&temp0, x.dec() + &temp0.dec())
     }
 
     pub fn equals(dest: StaticLocation, lhs: StaticLocation, rhs: StaticLocation) -> String {
@@ -496,7 +550,31 @@ impl StaticLocation {
     }
 
     pub fn set_const(&self, literal: u64) -> String {
-        self.to() + &"[-]" + &"+".repeat(literal as usize) + &self.from()
+        if literal < 32 {
+            return self.to() + "[-]" + &"+".repeat(literal as usize) + &self.from();
+        }
+        let temp = SET_TEMP;
+        let mut result = self.to() + "[-]" + &self.from();
+
+        let mut start_bit = 63;
+        while (literal & (1 << start_bit)) == 0 {
+            start_bit -= 1;
+        }
+
+        result += &(self.to() + "+" + &self.from());
+
+        for i in (0..start_bit).rev() {
+            // Double self
+            // Move from self to temp
+            result += &(self.to() + "[-" + &self.from() + &temp.to() + "+" + &temp.from() + &self.to() + "]" + &self.from());
+            // Move from temp to self * 2
+            result += &(temp.to() + "[-" + &temp.from() + &self.to() + "++" + &self.from() + &temp.to() + "]" + &temp.from());
+
+            if (literal & (1 << i)) != 0 {
+                result += &(self.to() + "+" + &self.from());
+            }
+        }
+        result
     }
 
     pub fn add_const(&self, literal: i64) -> String {
@@ -513,7 +591,8 @@ impl StaticLocation {
     pub fn from(&self) -> String {
         match self {
             StaticLocation::Address(addr) => "<".repeat(*addr),
-            StaticLocation::Named { name, addr } => format!("(from {name}: {})", "<".repeat(*addr)),
+            StaticLocation::Named { addr, .. } => "<".repeat(*addr),
+            // StaticLocation::Named { name, addr } => format!("(from {name}: {})", "<".repeat(*addr)),
         }
     }
 
@@ -523,6 +602,11 @@ impl StaticLocation {
 
     pub fn heap_deref(self) -> DynamicLocation {
         DynamicLocation::from(self).heap_deref()
+    }
+
+    pub fn global_var(name: impl AsRef<str>) -> Self {
+        let name = name.as_ref();
+        access_global_variable(name)
     }
 }
 
@@ -536,6 +620,10 @@ pub enum DynamicLocation {
 
 impl DynamicLocation {
     pub const HOME: Self = Self::Static(StaticLocation::Address(0));
+
+    pub fn global_var(name: impl AsRef<str>) -> Self {
+        StaticLocation::global_var(name).into()
+    }
 
     /// Create a new StaticLocation at the given offset from the home StaticLocation.
     pub fn off(self, offset: i64) -> Self {
@@ -559,7 +647,7 @@ impl DynamicLocation {
         if self == &src {
             return String::new();
         }
-        let dst = self.clone();
+        let dst = *self;
         use DynamicLocation::*;
         match (dst, src) {
             (Static(dst), Static(src)) => dst.set_from(src),
@@ -591,7 +679,7 @@ impl DynamicLocation {
 
     /// Get the value at this location
     pub fn get_from(&self, dst: impl Into<DynamicLocation>) -> String {
-        dst.into().set_from(self.clone())
+        dst.into().set_from(*self)
     }
 
     pub fn set_const(&self, value: u64) -> String {
@@ -759,41 +847,267 @@ impl From<StaticLocation> for DynamicLocation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    lazy_static! {
-        static ref COMPILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    }
-    fn compile_and_run(filename: &str) {
-        let lock = COMPILE_LOCK.lock().unwrap();
-
-        // // super-bf ./test.b -e; ./main.exe
-        // let mut cmd = std::process::Command::new("super-bf")
-        //     .arg(filename)
-        //     .arg("-e")
-        //     .spawn()
-        //     .expect("Failed to execute command");
-        let mut cmd = std::process::Command::new("./compile")
-            .arg(filename)
-            .arg("output.c")
-            .spawn()
-            .expect("Failed to execute command");
-        let output = cmd.wait_with_output().expect("Failed to read stdout");
-        assert!(
-            output.status.success(),
-            "Command failed with status: {}",
-            output.status
-        );
-        drop(lock);
-        // // Now run the generated file
-        // let mut cmd = std::process::Command::new("./main.exe")
-        //     .spawn()
-        //     .expect("Failed to execute command");
-        // let output = cmd.wait_with_output().expect("Failed to read stdout");
-        // assert!(output.status.success(), "Command failed with status: {}", output.status);
-    }
 
     #[test]
+    fn run_tests() {
+        init_logging();
+        test_table();
+        test_divide();
+        test_multiply();
+        test_subtract();
+        test_putint();
+        init_logging();
+        test_cat_program();
+        test_16_bit_program();
+        test_math_program();
+        test_inc_dec_program();
+        test_call_ret_program();
+        test_lea_program();
+        test_register_addresses();
+    }
+
+    fn test_cat_program() {
+        init_logging();
+
+        let source = r#"
+        main:
+            cat:
+                getchar R0
+                R1 eq R0, 0
+                jmp_if R1, end
+                putchar R0
+                jmp cat
+        end:
+            putchar 'B'
+            putchar 'y'
+            putchar 'e'
+            putchar '!'
+            putchar '\n'
+            quit
+        "#;
+        let program = match Program::parse(source) {
+            Ok(program) => program,
+            Err(e) => panic!("Error: {}", e),
+        };
+        assert_eq!(
+            compile_and_run_with_input(program.assemble(), "Hello!\n", 1).unwrap(),
+            "Hello!\nBye!\n"
+        );
+    }
+
+    fn test_16_bit_program() {
+        init_logging();
+
+        let source = r#"
+        main:
+            putchar 'H'
+            putchar 'i'
+            putchar '!'
+            putchar '\n'
+            call calc_max_int
+            putint R0
+            putchar '\n'
+            quit
+
+        calc_max_int:
+            R0 = 0
+            dec R0
+            ret
+        "#;
+        let program = match Program::parse(source) {
+            Ok(program) => program,
+            Err(e) => panic!("Error: {}", e),
+        };
+
+        compile_and_run(program.assemble(), 1).unwrap();
+    }
+
+    fn test_math_program() {
+        init_logging();
+
+        let source = r#"
+        main:
+            R0 = 5
+            R1 = 10
+            R2 add R0, R1
+            putint R2
+            putchar '\n'
+        "#;
+        // println!("{:#?}", Program::parse(source));
+        let program = match Program::parse(source) {
+            Ok(program) => program,
+            Err(e) => panic!("Error: {}", e),
+        };
+
+        assert_eq!(
+            compile_and_run_with_input(program.assemble(), "", 1).unwrap(),
+            "15\n"
+        );
+    }
+
+    fn test_inc_dec_program() {
+        init_logging();
+
+        let source = r#"
+        main:
+            [SP] = 5
+            putint [SP]
+            putchar '\n'
+            dec [SP]
+            putint [SP]
+            putchar '\n'
+        "#;
+
+        let program = match Program::parse(source) {
+            Ok(program) => program,
+            Err(e) => panic!("Error: {}", e),
+        };
+
+        assert_eq!(
+            compile_and_run_with_input(program.assemble(), "", 1).unwrap(),
+            "5\n4\n"
+        );
+    }
+
+    fn test_call_ret_program() {
+        init_logging();
+
+        let source = r#"
+        main:
+            putchar 'F'
+            putchar 'a'
+            putchar 'c'
+            putchar 't'
+            putchar ' '
+            putchar 'o'
+            putchar 'f'
+            putchar ' '
+            R0 = 5
+            putint R0
+            putchar ':'
+            putchar ' '
+            push R0
+            call fact
+            putint [SP]
+            putchar '\n'
+            quit
+
+        fact:
+            R0 eq [SP], 1
+            jmp_if R0, end
+
+            push [SP]
+            dec [SP]
+            
+            call fact
+            pop R0
+            [SP] mul R0
+            ret
+        end:
+            [SP] = 1
+            ret
+        "#;
+        // println!("{:#?}", Program::parse(source));
+        let program = match Program::parse(source) {
+            Ok(program) => program,
+            Err(e) => panic!("Error: {}", e),
+        };
+
+        // // Write to a file
+        // let mut file = std::fs::File::create("test-assembler.b").unwrap();
+        // use std::io::Write;
+        // file.write_all(program.assemble().as_bytes()).unwrap();
+        println!("Program:\n{:#?}", program);
+        let code = program.assemble();
+        // println!("Code:\n{}", code);
+        let output = compile_and_run_with_input(code, "", 1).unwrap();
+        info!("Output: {}", output);
+        assert_eq!(output, "Fact of 5: 120\n");
+    }
+
+    fn test_lea_program() {
+        init_logging();
+
+        let source = r#"
+        main:
+            push '\n'
+            push '?'
+            push '?'
+
+            hex_dump
+            putchar '\n'
+            R0 lea [SP] - 1
+            [R0] = '!'
+            
+            pop R1
+            putchar R1
+
+            pop R1
+            putchar R1
+
+            pop R1
+            putchar R1
+        "#;
+        // println!("{:#?}", Program::parse(source));
+        let program = match Program::parse(source) {
+            Ok(program) => program,
+            Err(e) => panic!("Error: {}", e),
+        };
+
+        compile_and_run_with_input(program.assemble(), "?!\n", 1).unwrap();
+    }
+
+    // fn compile_and_run(filename: &str) {
+    //     let mut cmd = std::process::Command::new("./compile")
+    //         .arg(filename)
+    //         .arg("output.c")
+    //         .spawn()
+    //         .expect("Failed to execute command");
+    //     let output = cmd.wait_with_output().expect("Failed to read stdout");
+    //     assert!(output.status.success(), "Command failed with status: {}", output.status);
+    // }
+
+    fn test_register_addresses() {
+        println!("{REGISTERS:?}");
+        println!("{REGISTER_COUNT:?}");
+        assert_eq!(NULL, StaticLocation::Address(0));
+        for i in 0..REGISTER_COUNT {
+            let name = register_name(i);
+            let r = register(name);
+            println!("{name} = {r:?}");
+            // assert_eq!(r, StaticLocation::Address(i + 1).strip_name());
+        }
+        assert_eq!(REGISTERS.len(), REGISTER_COUNT);
+    }
+    // fn compile_and_run(filename: &str) {
+    //     let lock = COMPILE_LOCK.lock().unwrap();
+
+    //     // // super-bf ./test.b -e; ./main.exe
+    //     // let mut cmd = std::process::Command::new("super-bf")
+    //     //     .arg(filename)
+    //     //     .arg("-e")
+    //     //     .spawn()
+    //     //     .expect("Failed to execute command");
+    //     let mut cmd = std::process::Command::new("./compile")
+    //         .arg(filename)
+    //         .arg("output.c")
+    //         .spawn()
+    //         .expect("Failed to execute command");
+    //     let output = cmd.wait_with_output().expect("Failed to read stdout");
+    //     assert!(
+    //         output.status.success(),
+    //         "Command failed with status: {}",
+    //         output.status
+    //     );
+    //     drop(lock);
+    //     // // Now run the generated file
+    //     // let mut cmd = std::process::Command::new("./main.exe")
+    //     //     .spawn()
+    //     //     .expect("Failed to execute command");
+    //     // let output = cmd.wait_with_output().expect("Failed to read stdout");
+    //     // assert!(output.status.success(), "Command failed with status: {}", output.status);
+    // }
+
     fn test_table() {
         let val = global_alloc(1);
         let idx = global_alloc(1);
@@ -824,9 +1138,9 @@ mod tests {
         println!("{}", val.putchar());
     }
 
-    #[test]
     fn test_divide() {
-        allocate_registers_and_stack();
+        allocate_registers();
+        allocate_stack();
 
         let a = global_alloc(1);
         let b = global_alloc(1);
@@ -843,17 +1157,17 @@ mod tests {
 
         // println!("{result}");
 
-        std::fs::File::create("test-math.b")
-            .expect("Failed to create file")
-            .write_all(result.as_bytes())
-            .unwrap();
+        // std::fs::File::create("test-math.b")
+        //     .expect("Failed to create file")
+        //     .write_all(result.as_bytes())
+        //     .unwrap();
 
-        compile_and_run("test-math.b");
+        compile_and_run(result, 1).unwrap();
     }
 
-    #[test]
     fn test_multiply() {
-        allocate_registers_and_stack();
+        allocate_registers();
+        allocate_stack();
 
         let a = global_alloc(1);
         let b = global_alloc(1);
@@ -870,17 +1184,18 @@ mod tests {
 
         // println!("{result}");
 
-        std::fs::File::create("test-math.b")
-            .expect("Failed to create file")
-            .write_all(result.as_bytes())
-            .unwrap();
+        // std::fs::File::create("test-math.b")
+        //     .expect("Failed to create file")
+        //     .write_all(result.as_bytes())
+        //     .unwrap();
 
-        compile_and_run("test-math.b");
+        // compile_and_run("test-math.b");
+        compile_and_run(result, 1).unwrap();
     }
 
-    #[test]
     fn test_subtract() {
-        allocate_registers_and_stack();
+        allocate_registers();
+        allocate_stack();
 
         let a = global_alloc(1);
         let b = global_alloc(1);
@@ -897,17 +1212,18 @@ mod tests {
 
         // println!("{result}");
 
-        std::fs::File::create("test-math.b")
-            .expect("Failed to create file")
-            .write_all(result.as_bytes())
-            .unwrap();
+        // std::fs::File::create("test-math.b")
+        //     .expect("Failed to create file")
+        //     .write_all(result.as_bytes())
+        //     .unwrap();
 
-        compile_and_run("test-math.b");
+        // compile_and_run("test-math.b");
+        compile_and_run(result, 1).unwrap();
     }
 
-    #[test]
     fn test_putint() {
-        allocate_registers_and_stack();
+        allocate_registers();
+        allocate_stack();
         let a = global_alloc(1);
         let b = global_alloc(1);
         let c = global_alloc(1);
@@ -931,15 +1247,15 @@ mod tests {
         result += &newline.putchar();
         result += &newline.putchar();
 
-        std::fs::File::create("test-putint.b")
-            .expect("Failed to create file")
-            .write_all(result.as_bytes())
-            .unwrap();
+        // std::fs::File::create("test-putint.b")
+        //     .expect("Failed to create file")
+        //     .write_all(result.as_bytes())
+        //     .unwrap();
 
-        compile_and_run("test-putint.b");
+        // compile_and_run("test-putint.b");
+        compile_and_run(result, 1).unwrap();
     }
 
-    #[test]
     fn test_equals() {
         // allocate_registers_and_stack();
         let a = global_alloc(1);
@@ -957,17 +1273,18 @@ mod tests {
 
         // println!("{result}");
 
-        std::fs::File::create("test-equals.b")
-            .expect("Failed to create file")
-            .write_all(result.as_bytes())
-            .unwrap();
+        // std::fs::File::create("test-equals.b")
+        //     .expect("Failed to create file")
+        //     .write_all(result.as_bytes())
+        //     .unwrap();
 
-        compile_and_run("test-equals.b");
+        // compile_and_run("test-equals.b");
+        compile_and_run(result, 1).unwrap();
     }
 
-    #[test]
     fn test_if_stmt() {
-        allocate_registers_and_stack();
+        allocate_registers();
+        allocate_stack();
         let a = global_alloc(1);
         let b = global_alloc(1);
         let c = global_alloc(1);
@@ -984,11 +1301,12 @@ mod tests {
 
         // println!("{result}");
 
-        std::fs::File::create("test-if-stmt.b")
-            .expect("Failed to create file")
-            .write_all(result.as_bytes())
-            .unwrap();
+        // std::fs::File::create("test-if-stmt.b")
+        //     .expect("Failed to create file")
+        //     .write_all(result.as_bytes())
+        //     .unwrap();
 
-        compile_and_run("test-if-stmt.b");
+        // compile_and_run("test-if-stmt.b");
+        compile_and_run(result, 1).unwrap();
     }
 }

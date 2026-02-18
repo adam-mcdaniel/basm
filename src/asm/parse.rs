@@ -27,9 +27,9 @@ pub type Res<'a, T> = IResult<&'a str, T, Error<'a>>;
 //
 
 // A helper to “eat” optional whitespace before and after a parser.
-fn ws<'a, F: 'a, O>(inner: F) -> impl FnMut(&'a str) -> Res<'a, O>
+fn ws<'a, F, O>(inner: F) -> impl FnMut(&'a str) -> Res<'a, O>
 where
-    F: FnMut(&'a str) -> Res<'a, O>,
+    F: 'a + FnMut(&'a str) -> Res<'a, O>,
 {
     // delimited(multispace0, inner, multispace0)
     delimited(space0, inner, space0)
@@ -39,6 +39,8 @@ where
 /// Parse an identifier: a letter or underscore followed by alphanumerics or underscores.
 fn parse_identifier(input: &str) -> Res<Symbol> {
     let (input, _) = space0(input)?;
+
+    
     let first_char = |c: char| c.is_ascii_alphabetic() || c == '_';
     let other_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let (input, id) = recognize(tuple((
@@ -46,6 +48,20 @@ fn parse_identifier(input: &str) -> Res<Symbol> {
         opt(take_while1(other_char)),
     )))(input)?;
     Ok((input, id.into()))
+}
+
+fn parse_user_identifier(input: &str) -> Res<Symbol> {
+    let (input, id) = parse_identifier(input)?;
+
+    // Make sure it doesnt match a reserved word like a register first
+    if REGISTER_NAMES.contains(&id.as_str()) {
+        return Err(nom::Err::Error(nom::error::VerboseError::from_error_kind(
+            input,
+            nom::error::ErrorKind::Tag,
+        )));
+    }
+
+    Ok((input, id))
 }
 
 /// A register is simply an identifier (e.g. "R0", "SP", "HP").
@@ -56,14 +72,11 @@ fn parse_register(input: &str) -> Res<StaticLocation> {
     if REGISTER_NAMES.contains(&id.as_str()) {
         Ok((input, StaticLocation::register(id.as_str())))
     } else {
-        return Err(nom::Err::Error(nom::error::VerboseError::from_error_kind(
+        Err(nom::Err::Error(nom::error::VerboseError::from_error_kind(
             input,
-            nom::error::ErrorKind::Fail,
-        )));
+            nom::error::ErrorKind::Tag,
+        )))
     }
-
-    // let (input, id) = parse_identifier(input)?;
-    // Ok((input, StaticLocation::register(id.as_str())))
 }
 
 /// Parse an immediate (number) and return it as an Operand.
@@ -112,7 +125,7 @@ fn parse_escape(input: &str) -> Res<char> {
                 u32::from_str_radix(hex, 16)
                     .ok()
                     .and_then(std::char::from_u32)
-                    .ok_or_else(|| nom::Err::Error((hex, nom::error::ErrorKind::Char)))
+                    .ok_or(nom::Err::Error((input, nom::error::ErrorKind::Tag)))
             }),
         )),
     )(input)
@@ -133,22 +146,37 @@ fn parse_char_literal(input: &str) -> Res<char> {
 ///   - Or a plain register.
 fn parse_dynamic_location(input: &str) -> Res<DynamicLocation> {
     let (input, result) = alt((
-        // map(
-        //     delimited(tag("["), ws(tag("SP")), char(']')),
-        //     |_| DynamicLocation::DerefStack(StaticLocation::register("SP")),
-        // ),
-        // map(
-        // delimited(tag("["), ws(tag("HP")), char(']')),
-        //     |_| DynamicLocation::DerefStack(StaticLocation::register("HP")),
-        // ),
         map(delimited(tag("["), ws(parse_register), char(']')), |reg| {
             DynamicLocation::DerefStack(reg)
         }),
-        // map(
-        //     delimited(delimited(tag("["), ws(tag("HBP")), ws(tag("+"))), ws(parse_register), char(']')),
-        //     |reg| DynamicLocation::DerefStack(reg),
-        // ),
-        map(parse_register, |reg| DynamicLocation::Static(reg)),
+        map(
+            delimited(
+                terminated(ws(tag("$")), ws(tag("["))),
+                ws(parse_register),
+                char(']'),
+            ),
+            DynamicLocation::DerefHeap,
+        ),
+        map(parse_register, DynamicLocation::Static),
+        map(
+            pair(
+                preceded(tag("@"), ws(parse_identifier)),
+                alt((
+                    preceded(
+                        pair(space0, ws(char('+'))),
+                        map(parse_immediate_literal, |n| n as i64),
+                    ),
+                    preceded(
+                        pair(space0, ws(char('-'))),
+                        map(parse_immediate_literal, |op| -(op as i64)),
+                    ),
+                )),
+            ),
+            |(reg, off)| DynamicLocation::global_var(reg).off(off),
+        ),
+        map(preceded(tag("@"), ws(parse_identifier)), |reg| {
+            DynamicLocation::global_var(reg)
+        }),
     ))(input)?;
     Ok((input, result))
 }
@@ -317,6 +345,13 @@ fn parse_set(input: &str) -> Res<BasicBlockOp> {
     Ok((input, BasicBlockOp::Set { dest, src }))
 }
 
+fn parse_set_label(input: &str) -> Res<BasicBlockOp> {
+    let (input, dest) = parse_dynamic_location(input)?;
+    let (input, _) = ws(tag("="))(input)?;
+    let (input, label) = parse_user_identifier(input)?;
+    Ok((input, BasicBlockOp::LabelAddr { label: label.into(), dest: dest.into() }))
+}
+
 /// Parse the `ne` instruction.
 fn parse_lea(input: &str) -> Res<BasicBlockOp> {
     let (input, dest) = parse_dynamic_location(input)?;
@@ -409,7 +444,7 @@ fn parse_putint(input: &str) -> Res<BasicBlockOp> {
 /// A helper for binary operations (add, sub, etc.) that take the form:
 ///   <op> <lhs>, <rhs>, <dest>
 /// where lhs and rhs are operands and dest is a dynamic location.
-fn parse_binary_op<'a, F>(
+fn parse_binary_op_infix<'a, F>(
     op_name: &'static str,
     constructor: F,
 ) -> impl FnMut(&'a str) -> Res<'a, BasicBlockOp>
@@ -430,6 +465,58 @@ where
         }
     }
 }
+fn parse_binary_op_prefix<'a, F>(
+    op_name: &'static str,
+    constructor: F,
+) -> impl FnMut(&'a str) -> Res<'a, BasicBlockOp>
+where
+    F: Fn(Operand, Operand, DynamicLocation) -> BasicBlockOp,
+{
+    move |input: &str| {
+        let (input, _) = space0(input)?;
+        let (input, _) = ws(tag(op_name))(input)?;
+        let (input, _) = space0(input)?;
+        let (input, dest) = parse_dynamic_location(input)?;
+        let (input, _) = ws(char(','))(input)?;
+        let (input, lhs) = parse_operand(input)?;
+        let (input, rhs) = opt(preceded(ws(char(',')), parse_operand))(input)?;
+        match rhs {
+            // Pass the dst as the lhs
+            None => Ok((input, constructor(Operand::Location(dest), lhs, dest))),
+            Some(rhs) => Ok((input, constructor(lhs, rhs, dest))),
+        }
+    }
+}
+
+fn parse_global(input: &str) -> Res<BasicBlockOp> {
+    let (input, _) = ws(tag("global"))(input)?;
+
+    let (input, _) = ws(char('@'))(input)?;
+    // Parse the dynamic location for the destination to write the global address
+    let (input, name) = parse_user_identifier(input)?;
+    // Parse the size of the global variable
+    let (input, size) = opt(preceded(ws(char(',')), parse_immediate_literal))(input)?;
+
+    declare_global_variable(name, size.unwrap_or(1) as usize);
+
+    // Return the parsed operation
+    Ok((input, BasicBlockOp::Nop))
+}
+
+fn parse_binary_op<'a, F>(
+    op_name: &'static str,
+    constructor: F,
+) -> impl FnMut(&'a str) -> Res<'a, BasicBlockOp>
+where
+    F: Fn(Operand, Operand, DynamicLocation) -> BasicBlockOp + Copy,
+{
+    // parse_binary_op_infix(op_name, constructor)
+
+    alt((
+        parse_binary_op_infix(op_name, constructor),
+        parse_binary_op_prefix(op_name, constructor),
+    ))
+}
 
 /// Parse the `add` instruction.
 fn parse_add(input: &str) -> Res<BasicBlockOp> {
@@ -449,6 +536,26 @@ fn parse_mul(input: &str) -> Res<BasicBlockOp> {
 /// Parse the `div` instruction.
 fn parse_div(input: &str) -> Res<BasicBlockOp> {
     parse_binary_op("div", |lhs, rhs, dest| BasicBlockOp::Div { lhs, rhs, dest })(input)
+}
+
+fn parse_bitxor(input: &str) -> Res<BasicBlockOp> {
+    parse_binary_op("xor", |lhs, rhs, dest| BasicBlockOp::Xor { lhs, rhs, dest })(input)
+}
+
+fn parse_bitand(input: &str) -> Res<BasicBlockOp> {
+    parse_binary_op("and", |lhs, rhs, dest| BasicBlockOp::And { lhs, rhs, dest })(input)
+}
+
+fn parse_bitor(input: &str) -> Res<BasicBlockOp> {
+    parse_binary_op("or", |lhs, rhs, dest| BasicBlockOp::Or { lhs, rhs, dest })(input)
+}
+
+fn parse_bitnot(input: &str) -> Res<BasicBlockOp> {
+    let (input, _) = ws(tag("not"))(input)?;
+    let (input, src) = parse_operand(input)?;
+    let (input, _) = ws(char(','))(input)?;
+    let (input, dest) = parse_dynamic_location(input)?;
+    Ok((input, BasicBlockOp::Not { src, dest }))
 }
 
 /*
@@ -482,7 +589,7 @@ fn parse_neg(input: &str) -> Res<BasicBlockOp> {
 /// Parse a label line: an identifier immediately followed by a colon.
 fn parse_label(input: &str) -> Res<Symbol> {
     let (input, _) = space0(input)?;
-    let (input, result) = map(terminated(parse_identifier, ws(char(':'))), Symbol::from)(input)?;
+    let (input, result) = map(terminated(parse_user_identifier, ws(char(':'))), Symbol::from)(input)?;
     let (input, _) = cut(parse_end_of_lines)(input)?;
     Ok((input, result))
 }
@@ -501,7 +608,7 @@ fn parse_quit(input: &str) -> Res<Op> {
 fn parse_jmp(input: &str) -> Res<Op> {
     let (input, _) = ws(tag("jmp"))(input)?;
     let (input, _) = space0(input)?;
-    let (input, label) = parse_identifier(input)?;
+    let (input, label) = parse_user_identifier(input)?;
     let (input, _) = cut(parse_end_of_lines)(input)?;
     Ok((input, Op::Jmp(next_basic_block_number(), label)))
 }
@@ -511,9 +618,19 @@ fn parse_jmp(input: &str) -> Res<Op> {
 fn parse_call(input: &str) -> Res<Op> {
     let (input, _) = ws(tag("call"))(input)?;
     let (input, _) = space0(input)?;
-    let (input, label) = parse_identifier(input)?;
+    let (input, label) = parse_user_identifier(input)?;
     let (input, _) = cut(parse_end_of_lines)(input)?;
     Ok((input, Op::Call(next_basic_block_number(), label)))
+}
+
+/// Parse the `call` instruction:
+///   call <register>
+fn parse_dyn_call(input: &str) -> Res<Op> {
+    let (input, _) = ws(tag("call"))(input)?;
+    let (input, _) = space0(input)?;
+    let (input, register) = parse_register(input)?;
+    let (input, _) = cut(parse_end_of_lines)(input)?;
+    Ok((input, Op::DynCall(next_basic_block_number(), register.into())))
 }
 
 /// Parse the `ret` instruction:
@@ -527,11 +644,11 @@ fn parse_ret(input: &str) -> Res<Op> {
 /// Parse the `jmp_if` instruction:
 ///   jmp_if <dynamic_location>, <label>
 fn parse_jmp_if(input: &str) -> Res<Op> {
-    let (input, _) = ws(tag("jmp_if"))(input)?;
+    let (input, _) = ws(alt((tag("jmp_if"), tag("jnz"))))(input)?;
     let (input, _) = space0(input)?;
     let (input, loc) = parse_dynamic_location(input)?;
     let (input, _) = ws(char(','))(input)?;
-    let (input, label) = parse_identifier(input)?;
+    let (input, label) = parse_user_identifier(input)?;
     let (input, _) = cut(parse_end_of_lines)(input)?;
     Ok((input, Op::JmpIf(next_basic_block_number(), loc, label)))
 }
@@ -552,23 +669,31 @@ fn parse_basic_block_op(input: &str) -> Res<BasicBlockOp> {
     let (input, op) = ws(alt((
         parse_hex_dump,
         parse_log,
+        parse_global,
         parse_dec_dump,
         parse_inc,
         parse_dec,
         parse_set,
+        parse_set_label,
         parse_lea,
         parse_getchar,
         parse_putchar,
         parse_putint,
-        parse_push,
-        parse_pop,
-        parse_add,
-        parse_sub,
-        parse_mul,
-        parse_div,
-        parse_neg,
-        parse_eq,
-        parse_ne,
+        alt((
+            parse_push,
+            parse_pop,
+            parse_bitxor,
+            parse_bitand,
+            parse_bitor,
+            parse_bitnot,
+            parse_add,
+            parse_sub,
+            parse_mul,
+            parse_div,
+            parse_neg,
+            parse_eq,
+            parse_ne,
+        ))
     )))(input)?;
     let (input, _) = cut(parse_end_of_lines)(input)?;
     Ok((input, op))
@@ -613,7 +738,7 @@ fn parse_labeled_basic_block(input: &str) -> Res<Op> {
 }
 
 fn parse_op(input: &str) -> Res<Op> {
-    if input == "" {
+    if input.is_empty() {
         return Err(nom::Err::Error(nom::error::VerboseError::from_error_kind(
             input,
             nom::error::ErrorKind::Fail,
@@ -627,6 +752,7 @@ fn parse_op(input: &str) -> Res<Op> {
     let (input, op) = alt((
         parse_quit,
         parse_call,
+        parse_dyn_call,
         parse_ret,
         parse_jmp_if,
         parse_jmp,
@@ -654,7 +780,7 @@ fn strip_comments(input: &str) -> String {
         if c == '/' {
             if let Some('/') = input_chars.peek() {
                 // Skip the rest of the line
-                while let Some(c) = input_chars.next() {
+                for c in input_chars.by_ref() {
                     if c == '\n' {
                         output.push(c);
                         break;
@@ -677,7 +803,7 @@ fn strip_comments(input: &str) -> String {
             // Skip the rest of the line
             if let Some(';') = input_chars.peek() {
                 // Skip the rest of the line
-                while let Some(c) = input_chars.next() {
+                for c in input_chars.by_ref() {
                     if c == '\n' {
                         output.push(c);
                         break;
@@ -691,8 +817,8 @@ fn strip_comments(input: &str) -> String {
     output
 }
 
-pub fn parse(input: &str) -> Result<Program, String> {
-    match parse_program(&(strip_comments(input) + "\n")) {
+fn parse_helper(input: &str) -> Result<Program, String> {
+    match parse_program(input) {
         Ok((rest, program)) => {
             if rest.is_empty() {
                 Ok(program)
@@ -703,15 +829,17 @@ pub fn parse(input: &str) -> Result<Program, String> {
                 ))
             }
         }
-        Err(e) => {
-            println!("Error: {:#?}", e);
-            match e {
-                nom::Err::Error(e) => Err(format!("Error: {}", convert_error(input, e))),
-                nom::Err::Failure(e) => Err(format!("Failure: {}", convert_error(input, e))),
-                nom::Err::Incomplete(_) => Err("Incomplete input".into()),
-            }
-        }
+        Err(e) => match e {
+            nom::Err::Error(e) => Err(format!("Error: {}", convert_error(input, e))),
+            nom::Err::Failure(e) => Err(format!("Failure: {}", convert_error(input, e))),
+            nom::Err::Incomplete(_) => Err("Incomplete input".into()),
+        },
     }
+}
+
+pub(super) fn parse(input: &str) -> Result<Program, String> {
+    let input = strip_comments(input) + "\n";
+    parse_helper(&input)
 }
 
 #[cfg(test)]

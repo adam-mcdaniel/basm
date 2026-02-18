@@ -1,8 +1,8 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use std::process::{Command, Stdio};
-use std::io::Write;
 use basm::{compile_to_exe, init_logging, Program};
+use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use lazy_static::lazy_static;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use tracing::*;
 
@@ -12,7 +12,9 @@ fn compile_example(name: &str, cell_bytes: u8) {
     info!("Compiling example: {}", asm_path);
     let asm = std::fs::read_to_string(asm_path).expect("Failed to read assembly file");
     // Compile the assembly code to Brainfuck
-    let bf = Program::parse(&asm).expect("Failed to parse assembly code").assemble();
+    let bf = Program::parse(&asm)
+        .expect("Failed to parse assembly code")
+        .assemble();
     // Write the Brainfuck code to `main`
     compile_to_exe(bf, cell_bytes).expect("Failed to compile Brainfuck code");
 }
@@ -38,7 +40,9 @@ fn benchmark_example(c: &mut Criterion, example: &str, cell_bytes: u8) {
                 .expect("Failed to start program");
 
             let stdin = child.stdin.as_mut().expect("Failed to open stdin");
-            stdin.write_all(b"Hello!\n").expect("Failed to write to stdin");
+            stdin
+                .write_all(b"Hello!\n")
+                .expect("Failed to write to stdin");
 
             let output = child.wait_with_output().expect("Failed to read output");
             let output_str = String::from_utf8_lossy(&output.stdout);
@@ -56,7 +60,6 @@ fn benchmark_examples(c: &mut Criterion) {
     benchmark_example(c, "factorial", 1);
     benchmark_example(c, "cat", 1);
 }
-
 
 criterion_group!(benches, benchmark_examples);
 criterion_main!(benches);

@@ -14,7 +14,7 @@ pub fn scale_ascii_art(art: &str, scale_factor: usize) -> String {
     for line in &lines {
         let scaled_line: String = line
             .chars()
-            .flat_map(|c| std::iter::repeat(c).take(scale_factor)) // Scale horizontally
+            .flat_map(|c| std::iter::repeat_n(c, scale_factor)) // Scale horizontally
             .collect();
 
         for _ in 0..scale_factor {
@@ -131,6 +131,7 @@ lazy_static! {
         m.insert("tiny", include_str!("./templates/tiny.txt"));
         m.insert("footgun", include_str!("./templates/footgun.txt"));
         m.insert("adam", include_str!("./templates/adam.txt"));
+        m.insert("adam-vert", include_str!("./templates/adam-vert.txt"));
         m.insert("jolly-roger", include_str!("./templates/jolly-roger.txt"));
         m.insert("cigarette", include_str!("./templates/cigarette.txt"));
         m
@@ -173,8 +174,7 @@ pub fn apply_template_from_name_or_file(
             // Open it from the file system
             let path = Path::new(name);
             check_valid_template(name);
-            let template_file = std::fs::read_to_string(path)?;
-            template_file
+            std::fs::read_to_string(path)?
         }
     };
 
@@ -184,8 +184,7 @@ pub fn apply_template_from_name_or_file(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::*;
+    use crate::{util::ascii::apply_ascii_art_template, *};
 
     #[test]
     fn test_apply_template() {
@@ -227,5 +226,8 @@ mod tests {
             ret";
         let bf = crate::Program::parse(asm).unwrap().assemble();
         let comment = "adam mcdaniel is cool";
+        let result = apply_ascii_art_template(include_str!("./templates/adam.txt"), bf, comment);
+        assert!(result.contains("adam mcdaniel is cool"));
+        assert!(true, "Template applied successfully");
     }
 }

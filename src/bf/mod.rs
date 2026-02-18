@@ -2,17 +2,13 @@ use std::{
     fs::File,
     io::Write,
     process::{Command, Stdio},
-    sync::Mutex,
 };
 
-use lazy_static::lazy_static;
+// use lazy_static::lazy_static;
 use tracing::*;
 
+// pub mod opt;
 mod parse;
-// Create a compile lock
-lazy_static! {
-    static ref COMPILE_LOCK: Mutex<()> = Mutex::new(());
-}
 
 pub fn simplify_bf(mut bf: String) -> String {
     info!("Emitting brainfuck...");
@@ -28,6 +24,26 @@ pub fn simplify_bf(mut bf: String) -> String {
     for op in &ops {
         // bf.push_str(&op.to_bf());
         op.write_bf(&mut bf, 1);
+    }
+    bf
+}
+
+pub fn change_bf_cell_size(mut bf: String, bytes: u8) -> String {
+    info!("Changing brainfuck cell size to {bytes} bytes...");
+    if bytes == 1 {
+        return simplify_bf(bf);
+    }
+    // Parse with nom
+    let ops = match parse::parse(&bf) {
+        Ok(ops) => ops,
+        Err(e) => {
+            error!("Failed to parse brainfuck: {e}");
+            return String::new();
+        }
+    };
+    bf.clear();
+    for op in &ops {
+        op.write_bf(&mut bf, bytes);
     }
     bf
 }
@@ -65,13 +81,13 @@ pub fn compile_to_c(mut bf: String, bytes: u8) -> String {
     bf.push_str("#include <stdlib.h>\n");
     bf.push_str("int main() {\n");
     if bytes == 1 {
-        bf.push_str("    unsigned char *tape = calloc(30000, sizeof(char));\n");
+        bf.push_str("    unsigned char *tape = calloc(100000, sizeof(char));\n");
         bf.push_str("    unsigned char *ptr = tape;\n");
     } else if bytes == 2 {
-        bf.push_str("    unsigned short *tape = calloc(30000, sizeof(short));\n");
+        bf.push_str("    unsigned short *tape = calloc(100000, sizeof(short));\n");
         bf.push_str("    unsigned short *ptr = tape;\n");
     } else if bytes == 4 {
-        bf.push_str("    unsigned int *tape = calloc(30000, sizeof(int));\n");
+        bf.push_str("    unsigned int *tape = calloc(100000, sizeof(int));\n");
         bf.push_str("    unsigned int *ptr = tape;\n");
     } else {
         panic!("Unsupported cell size: {bytes}");
@@ -120,12 +136,10 @@ pub fn compile_to_exe(mut bf: String, bytes: u8) -> Result<(), Box<dyn std::erro
 }
 
 pub fn compile_and_run(bf: String, bytes: u8) -> Result<(), Box<dyn std::error::Error>> {
-    let lock = COMPILE_LOCK.lock().unwrap();
     compile_to_exe(bf, bytes)?;
     info!("Running executable...");
     let mut child = Command::new("./main").spawn()?;
     child.wait()?;
-    drop(lock);
     Ok(())
 }
 
@@ -134,11 +148,10 @@ pub fn compile_and_run_with_input(
     input: &str,
     bytes: u8,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let lock = COMPILE_LOCK.lock().unwrap();
     compile_to_exe(bf, bytes)?;
     // std::process::Command::new(&format!("./{filename}")).status()?;
     info!("Running executable with input...");
-    let mut child = Command::new(&format!("./main"))
+    let mut child = Command::new("./main")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -148,7 +161,6 @@ pub fn compile_and_run_with_input(
 
         // Print the output
         let output = child.wait_with_output()?;
-        drop(lock);
         Ok(String::from_utf8(output.stdout)?)
     }
 }
@@ -189,6 +201,7 @@ impl Op {
             (Self::Zero, Self::Zero) => true,
             _ => false,
         }
+        // false
     }
 
     pub fn write_ook(&self, ook: &mut String, target_cell_bytes: u8) {
@@ -254,29 +267,59 @@ impl Op {
             match self {
                 Self::Move(n) => {
                     if *n > 0 {
-                        bf.push_str(&">>>".repeat(*n as usize));
+                        bf.push_str(&">>>>".repeat(*n as usize));
                     } else {
-                        bf.push_str(&"<<<".repeat(-*n as usize));
+                        bf.push_str(&"<<<<".repeat(-*n as usize));
                     }
                 }
+
                 Self::Add(n) => {
                     if *n > 0 {
-                        bf.push_str(&"+[<+>>>+<<-]<[>+<-]+>>>[<<<->>>[-]]<<<[->>+<<]>".repeat(*n as usize));
+                        bf.push_str(&">+<+[>-]>[->>+<]<<".repeat(*n as usize));
                     } else {
-                        bf.push_str(&"[<+>>>+<<-]<[>+<-]+>>>[<<<->>>[-]]<<<[->>-<<]>-".repeat(-*n as usize));
+                        bf.push_str(&">+<[>-]>[->>-<]<<-".repeat(-*n as usize));
                     }
                 }
+
                 Self::Zero => {
-                    Self::While.write_bf(bf, target_cell_bytes);
-                    Self::Add(-1).write_bf(bf, target_cell_bytes);
-                    Self::End.write_bf(bf, target_cell_bytes);
-                },
+                    // Self::While.write_bf(bf, target_cell_bytes);
+                    // Self::Add(-1).write_bf(bf, target_cell_bytes);
+                    // Self::End.write_bf(bf, target_cell_bytes);
+                    bf.push_str(" >>>[-]<<<[-]");
+                }
+
                 Self::Put => bf.push('.'),
-                Self::Get => bf.push(','),
-                Self::While => bf.push_str("[>>+>>>+<<<<<-]>>>>>[<<<<<+>>>>>-]<<<[[-]<<<+>>>]<[>+>>>+<<<<-]>>>>[<<<<+>>>>-]<<<[[-]<<<+>>>]<<<[[-]>"),
-                Self::End => bf.push_str("[>>+>>>+<<<<<-]>>>>>[<<<<<+>>>>>-]<<<[[-]<<<+>>>]<[>+>>>+<<<<-]>>>>[<<<<+>>>>-]<<<[[-]<<<+>>>]<<<]>"),
+
+                Self::Get => bf.push_str(">>>[-]<<<[-],"),
+                Self::While => bf.push_str(" >+<[>-]>[->+>[<-]<[<]>[-<+>]]<-[+<"),
+                Self::End => bf.push_str(">+<[>-]>[->+>[<-]<[<]>[-<+>]]<-]<"),
                 Self::HexDump => bf.push('#'),
                 Self::DecDump => bf.push('$'),
+                // Self::Move(n) => {
+                //     if *n >= 0 {
+                //         bf.push_str(&">>>".repeat(*n as usize));
+                //     } else {
+                //         bf.push_str(&"<<<".repeat(-*n as usize));
+                //     }
+                // }
+                // Self::Add(n) => {
+                //     if *n >= 0 {
+                //         bf.push_str(&"+[<+>>>+<<-]<[>+<-]+>>>[<<<->>>[-]]<<<[->>+<<]>".repeat(*n as usize));
+                //     } else {
+                //         bf.push_str(&"[<+>>>+<<-]<[>+<-]+>>>[<<<->>>[-]]<<<[->>-<<]>-".repeat(-*n as usize));
+                //     }
+                // }
+                // Self::Zero => {
+                //     Self::While.write_bf(bf, target_cell_bytes);
+                //     Self::Add(-1).write_bf(bf, target_cell_bytes);
+                //     Self::End.write_bf(bf, target_cell_bytes);
+                // },
+                // Self::Put => bf.push('.'),
+                // Self::Get => bf.push(','),
+                // Self::While => bf.push_str("[>>+>>>+<<<<<-]>>>>>[<<<<<+>>>>>-]<<<[[-]<<<+>>>]<[>+>>>+<<<<-]>>>>[<<<<+>>>>-]<<<[[-]<<<+>>>]<<<[[-]>"),
+                // Self::End => bf.push_str("[>>+>>>+<<<<<-]>>>>>[<<<<<+>>>>>-]<<<[[-]<<<+>>>]<[>+>>>+<<<<-]>>>>[<<<<+>>>>-]<<<[[-]<<<+>>>]<<<]>"),
+                // Self::HexDump => bf.push('#'),
+                // Self::DecDump => bf.push('$'),
             }
         } else if target_cell_bytes == 4 {
             match self {
@@ -372,6 +415,24 @@ impl Op {
     }
 }"#,
             ),
+        }
+    }
+}
+
+impl From<char> for Op {
+    fn from(c: char) -> Self {
+        match c {
+            '>' => Op::Move(1),
+            '<' => Op::Move(-1),
+            '+' => Op::Add(1),
+            '-' => Op::Add(-1),
+            '.' => Op::Put,
+            ',' => Op::Get,
+            '[' => Op::While,
+            ']' => Op::End,
+            '#' => Op::HexDump,
+            '$' => Op::DecDump,
+            _ => panic!("Unknown Brainfuck character: {c}"),
         }
     }
 }

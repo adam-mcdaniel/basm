@@ -70,7 +70,7 @@ fn new_symbol(name: &str) -> (Symbol, u64) {
 }
 
 /// A symbol that uses string interning
-#[derive(Clone, Hash, Eq, Ord)]
+#[derive(Clone)]
 pub struct Symbol(Arc<String>);
 
 impl Symbol {
@@ -97,8 +97,7 @@ impl Symbol {
     pub fn unused_id() -> u64 {
         let mut id_counter = ID_COUNTER.write().unwrap();
         *id_counter += 1;
-        let id = *id_counter;
-        id
+        *id_counter
     }
 
     pub fn from_id(id: u64) -> Self {
@@ -189,11 +188,31 @@ impl PartialEq for Symbol {
 /// Otherwise, it compares the internal strings of the symbols.
 impl PartialOrd for Symbol {
     #[inline]
+    #[allow(clippy::non_canonical_partial_ord_impl)]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         if Arc::ptr_eq(&self.0, &other.0) {
             return Some(std::cmp::Ordering::Equal);
         }
         self.0.partial_cmp(&other.0)
+    }
+}
+
+impl Eq for Symbol {}
+impl Ord for Symbol {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return std::cmp::Ordering::Equal;
+        }
+        self.0.cmp(&other.0)
+    }
+}
+
+impl Hash for Symbol {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Use the internal string representation of the symbol for hashing
+        self.0.hash(state);
     }
 }
 
@@ -218,6 +237,12 @@ impl Debug for Symbol {
 
 impl Borrow<str> for Symbol {
     fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for Symbol {
+    fn as_ref(&self) -> &str {
         self.0.as_str()
     }
 }

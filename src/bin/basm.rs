@@ -28,7 +28,7 @@ pub struct Args {
     pub target: Backend,
 
     /// Compile in release mode
-    #[arg(short, long, default_value_t = true)]
+    #[arg(short, long, default_value_t = false)]
     pub release: bool,
 
     /// The ASCII art template to apply to output BrainFuck code.
@@ -47,7 +47,7 @@ fn main() {
     init_logging();
     let args = Args::parse();
 
-    if args.art.as_ref().map(|x| x.as_str()) == Some("list") {
+    if args.art.as_deref() == Some("list") {
         let templates = util::ascii::get_template_names();
         info!("Available ASCII art templates:");
         for template in templates {
@@ -122,11 +122,15 @@ impl Source {
         if self == other {
             return true;
         }
-        match (self, other) {
-            (Self::BrainFuck, Self::BrainFuck) => true,
-            (Self::Assembly, Self::Assembly) => true,
-            _ => false,
-        }
+        // match (self, other) {
+        //     (Self::BrainFuck, Self::BrainFuck) => true,
+        //     (Self::Assembly, Self::Assembly) => true,
+        //     _ => false,
+        // }
+        matches!(
+            (self, other),
+            (Self::BrainFuck, Self::BrainFuck) | (Self::Assembly, Self::Assembly)
+        )
     }
 
     pub fn from_file_extension(extension: &str) -> Option<Self> {
@@ -211,22 +215,36 @@ impl Backend {
         if self == other {
             return true;
         }
-        match (self, other) {
+        matches!(
+            (self, other),
             (
                 Backend::C | Backend::C16Bit | Backend::C32Bit,
                 Backend::C | Backend::C16Bit | Backend::C32Bit,
-            ) => true,
-            (
+            ) | (
                 Backend::Exe | Backend::Exe16Bit | Backend::Exe32Bit,
                 Backend::Exe | Backend::Exe16Bit | Backend::Exe32Bit,
-            ) => true,
-            (
+            ) | (
                 Backend::Run | Backend::Run16Bit | Backend::Run32Bit,
                 Backend::Run | Backend::Run16Bit | Backend::Run32Bit,
-            ) => true,
-            (Backend::BrainFuck, Backend::BrainFuck) => true,
-            _ => false,
-        }
+            ) | (Backend::BrainFuck, Backend::BrainFuck)
+        )
+
+        // match (self, other) {
+        //     (
+        //         Backend::C | Backend::C16Bit | Backend::C32Bit,
+        //         Backend::C | Backend::C16Bit | Backend::C32Bit,
+        //     ) => true,
+        //     (
+        //         Backend::Exe | Backend::Exe16Bit | Backend::Exe32Bit,
+        //         Backend::Exe | Backend::Exe16Bit | Backend::Exe32Bit,
+        //     ) => true,
+        //     (
+        //         Backend::Run | Backend::Run16Bit | Backend::Run32Bit,
+        //         Backend::Run | Backend::Run16Bit | Backend::Run32Bit,
+        //     ) => true,
+        //     (Backend::BrainFuck, Backend::BrainFuck) => true,
+        //     _ => false,
+        // }
     }
 
     pub fn from_file_extension(extension: &str) -> Option<Self> {
@@ -307,7 +325,7 @@ pub fn write_output_file(args: &Args, output: &[u8]) -> Result<()> {
 pub fn make_ascii_art(args: &Args, bf: String) -> Result<String> {
     if let Some(template) = &args.art {
         info!("Using ASCII art template: {}", template);
-        let comment = args.comment.as_ref().map(|s| s.as_str());
+        let comment = args.comment.as_deref();
         if let Some(comment) = comment {
             info!("Using ASCII art comment: {}", comment);
         }
@@ -338,15 +356,21 @@ pub fn build_for_backend(args: &Args) -> Result<()> {
             std::fs::write(&temp_file, c)?;
             // Now, compile the temp file to an executable
             if args.release {
-                std::process::Command::new("gcc")
-                    .arg("-Ofast")
+                std::process::Command::new("clang")
+                    .arg("-O3")
+                    .arg("-ffast-math")
                     .arg("-o")
                     .arg(args.output.as_ref().unwrap())
                     .arg(&temp_file)
                     .status()?;
             } else {
-                std::process::Command::new("gcc")
-                    .arg("-g")
+                std::process::Command::new("clang")
+                    .arg("-g0")
+                    .arg("-O0")
+                    .arg("-fno-vectorize")
+                    .arg("-fno-inline")
+                    .arg("-fno-ident")
+                    .arg("-fno-unroll-loops")
                     .arg("-o")
                     .arg(args.output.as_ref().unwrap())
                     .arg(&temp_file)
@@ -384,15 +408,21 @@ pub fn build_for_backend(args: &Args) -> Result<()> {
 
             // Now, compile the temp file to an executable
             if args.release {
-                std::process::Command::new("gcc")
-                    .arg("-Ofast")
+                std::process::Command::new("clang")
+                    .arg("-O3")
+                    .arg("-ffast-math")
                     .arg("-o")
                     .arg(&temp_exe)
                     .arg(&temp_c)
                     .status()?;
             } else {
-                std::process::Command::new("gcc")
-                    .arg("-g")
+                std::process::Command::new("clang")
+                    .arg("-g0")
+                    .arg("-O0")
+                    .arg("-fno-vectorize")
+                    .arg("-fno-inline")
+                    .arg("-fno-ident")
+                    .arg("-fno-unroll-loops")
                     .arg("-o")
                     .arg(&temp_exe)
                     .arg(&temp_c)

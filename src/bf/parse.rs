@@ -58,6 +58,16 @@ fn parse_ops(input: &str) -> Res<Vec<Op>> {
         }
         optimized_ops.push(op);
     }
+    // Check for `While`, `Add(-1)`, and `End` patterns
+    for i in 0..optimized_ops.len() {
+        if let Op::While = optimized_ops[i] {
+            if i + 2 < optimized_ops.len() && optimized_ops[i + 1] == Op::Add(-1) && optimized_ops[i + 2] == Op::End {
+                optimized_ops[i] = Op::Zero; // Replace with Zero
+                optimized_ops.remove(i + 1); // Remove Add(-1)
+                optimized_ops.remove(i + 1); // Remove End
+            }
+        }
+    }
 
     Ok((input, optimized_ops))
 }

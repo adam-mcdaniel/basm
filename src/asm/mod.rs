@@ -1,16 +1,19 @@
+use crate::bf::change_bf_cell_size;
+
 use super::*;
+use tracing::*;
 
 mod parse;
-pub use parse::parse;
+use parse::parse;
 
 use std::collections::HashMap;
 use std::sync::RwLock;
 
 pub const NULL: StaticLocation = StaticLocation::Address(0);
 
-pub const STACK_SIZE: usize = 1000;
-pub const HEAP_SIZE: usize = 1000;
-pub const CALL_STACK_SIZE: usize = 1000;
+pub const STACK_SIZE: usize = 6000;
+pub const HEAP_SIZE: usize = 100;
+pub const CALL_STACK_SIZE: usize = 100;
 
 pub const CELLS_PER_STACK_ELEMENT: usize = 2;
 
@@ -45,6 +48,7 @@ registers!(
     VAL_TEMP,
     CALL_SP,
     PUSH_TEMP,
+    ZERO,
     T0,
     T1,
     T2,
@@ -92,8 +96,31 @@ registers!(
     R13,
     R14,
     R15,
-    ZERO,
     TRASH,
+    BIT_TEMP0,
+    BIT_TEMP1,
+    BIT_TEMP2,
+    BIT_TEMP3,
+    BIT_TEMP4,
+    BIT_TEMP5,
+    BIT_TEMP6,
+    BIT_TEMP7,
+    BIT_TEMP8,
+    BIT_TEMP9,
+    BIT_TEMP10,
+    BIT_TEMP11,
+    BIT_TEMP12,
+    BIT_TEMP13,
+    BIT_TEMP14,
+    BIT_TEMP15,
+    BIT_TEMP16,
+    BIT_TEMP17,
+    BIT_TEMP18,
+    BIT_TEMP19,
+    BIT_TEMP20,
+    BIT_TEMP21,
+    BIT_TEMP22,
+    BIT_TEMP23,
 );
 
 fn log(msg: String, locations: &[DynamicLocation]) -> String {
@@ -107,12 +134,25 @@ fn log(msg: String, locations: &[DynamicLocation]) -> String {
     result
 }
 
-pub fn allocate_registers_and_stack() -> Table {
+// pub fn allocate_registers_and_stack() -> Table {
+//     // Allocate the registers
+//     info!("Allocating registers...");
+//     let register_addresses = global_alloc(REGISTER_COUNT + 100);
+//     info!("Allocated registers at {register_addresses}");
+//     // Allocate the stack
+//     info!("Allocating stack...");
+//     Table::allocate(STACK_SIZE)
+// }
+
+pub fn allocate_registers() {
     // Allocate the registers
     info!("Allocating registers...");
-    let register_addresses = global_alloc(REGISTER_COUNT + 100);
+    global_alloc(32);
+    let register_addresses = global_alloc(REGISTER_COUNT);
     info!("Allocated registers at {register_addresses}");
-    // Allocate the stack
+}
+
+pub fn allocate_stack() -> Table {
     info!("Allocating stack...");
     Table::allocate(STACK_SIZE)
 }
@@ -145,7 +185,7 @@ pub fn register(name: &str) -> StaticLocation {
     let index = REGISTER_NAMES
         .iter()
         .position(|&r| r == name)
-        .expect(format!("Unknown register: {name}").as_str());
+        .unwrap_or_else(|| panic!("Unknown register: {name}"));
     REGISTERS[index]
 }
 
@@ -154,9 +194,10 @@ pub fn register_name(i: usize) -> &'static str {
 }
 lazy_static! {
     pub static ref STACK_HEAP_CALL_STACK: (Table, Table, Table) = {
-        let stack = allocate_registers_and_stack();
-        let heap = allocate_heap();
+        allocate_registers();
         let call_stack = allocate_call_stack();
+        let stack = allocate_stack();
+        let heap = allocate_heap();
         (stack, heap, call_stack)
     };
     pub static ref STACK: Table = STACK_HEAP_CALL_STACK.0;
@@ -180,6 +221,14 @@ pub enum Operand {
 
 #[derive(Debug, Clone)]
 pub enum BasicBlockOp {
+    /// Do nothing, used for padding
+    Nop,
+    /// Set a register equal to a label address
+    LabelAddr {
+        label: Symbol,
+        dest: DynamicLocation,
+    },
+
     /// `push R0` gets the value of R0 and pushes it onto the stack
     /// `push 1` pushes the immediate 1 onto the stack
     Push(Operand),
@@ -243,6 +292,24 @@ pub enum BasicBlockOp {
         dest: DynamicLocation,
     },
 
+    Xor {
+        lhs: Operand,
+        rhs: Operand,
+        dest: DynamicLocation,
+    },
+    And {
+        lhs: Operand,
+        rhs: Operand,
+        dest: DynamicLocation,
+    },
+    Or {
+        lhs: Operand,
+        rhs: Operand,
+        dest: DynamicLocation,
+    },
+    /// Bitwise NOT an operand and store the result in the destination.
+    Not { src: Operand, dest: DynamicLocation },
+
     /// Negate an operand and store the result in the destination.
     Neg { src: Operand, dest: DynamicLocation },
 
@@ -282,7 +349,7 @@ fn pop_from_call_stack(loc: StaticLocation) -> String {
 fn push(op: Operand) -> String {
     use Operand::*;
     match op {
-        Immediate(n) => SP.inc() + &SP.stack_deref().set_const(n as u64),
+        Immediate(n) => SP.inc() + &SP.stack_deref().set_const(n),
         Location(loc) => {
             DynamicLocation::from(PUSH_TEMP).set_from(loc)
                 + &SP.inc()
@@ -303,6 +370,8 @@ impl BasicBlockOp {
         use BasicBlockOp::*;
         use Operand::*;
         match self {
+            Nop => String::new(),
+
             Push(op) => push(*op),
 
             Pop(op) => pop(*op),
@@ -321,6 +390,15 @@ impl BasicBlockOp {
                 None => loc.dec(),
                 Some(amount) => loc.sub_const(*amount as i64),
             },
+
+            LabelAddr { label, dest } => {
+                let bb_names = BASIC_BLOCK_NAMES.read().unwrap();
+                let target = bb_names
+                    .get(label)
+                    .map(|bb| bb.number)
+                    .unwrap_or_else(|| panic!("Unknown basic block {label}"));
+                dest.set_const(target as u64)
+            }
 
             GetAddr {
                 src,
@@ -375,37 +453,36 @@ impl BasicBlockOp {
                     }
                     (DynamicLocation::DerefHeap(loc), Some(Location(offset))) => {
                         dest.set_from(*loc)
-                        // + &DynamicLocation::plus(*dest, *dest, *offset)
-                        + &if *negative {
-                            DynamicLocation::minus(*dest, *dest, *offset)
-                        } else {
-                            DynamicLocation::plus(*dest, *dest, *offset)
-                        }
+                            + &if *negative {
+                                DynamicLocation::minus(*dest, *dest, *offset)
+                            } else {
+                                DynamicLocation::plus(*dest, *dest, *offset)
+                            }
                     }
                 }
             }
 
             Set { src, dest } => match src {
-                Immediate(n) => dest.set_const(*n as u64),
+                Immediate(n) => dest.set_const(*n),
                 Location(loc) => dest.set_from(*loc),
             },
 
             GetChar(None) => TRASH.getchar(),
             GetChar(Some(loc)) => loc.getchar(),
 
-            PutChar(Immediate(n)) => TRASH.set_const(*n as u64) + &TRASH.putchar(),
+            PutChar(Immediate(n)) => TRASH.set_const(*n) + &TRASH.putchar(),
             PutChar(Location(loc)) => loc.putchar(),
 
-            PutInt(Immediate(n)) => TRASH.set_const(*n as u64) + &TRASH.putint(),
+            PutInt(Immediate(n)) => TRASH.set_const(*n) + &TRASH.putint(),
             PutInt(Location(loc)) => loc.putint(),
 
             Add { lhs, rhs, dest } => {
                 let lhs = match lhs {
-                    Immediate(n) => DynamicLocation::from(T0).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
                     Location(loc) => DynamicLocation::from(T0).set_from(*loc),
                 };
                 let rhs = match rhs {
-                    Immediate(n) => DynamicLocation::from(T1).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T1).set_const(*n),
                     Location(loc) => DynamicLocation::from(T1).set_from(*loc),
                 };
                 lhs + &rhs
@@ -419,11 +496,11 @@ impl BasicBlockOp {
 
             Sub { lhs, rhs, dest } => {
                 let lhs = match lhs {
-                    Immediate(n) => DynamicLocation::from(T0).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
                     Location(loc) => DynamicLocation::from(T0).set_from(*loc),
                 };
                 let rhs = match rhs {
-                    Immediate(n) => DynamicLocation::from(T1).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T1).set_const(*n),
                     Location(loc) => DynamicLocation::from(T1).set_from(*loc),
                 };
                 lhs + &rhs
@@ -437,11 +514,11 @@ impl BasicBlockOp {
 
             Mul { lhs, rhs, dest } => {
                 let lhs = match lhs {
-                    Immediate(n) => DynamicLocation::from(T0).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
                     Location(loc) => DynamicLocation::from(T0).set_from(*loc),
                 };
                 let rhs = match rhs {
-                    Immediate(n) => DynamicLocation::from(T1).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T1).set_const(*n),
                     Location(loc) => DynamicLocation::from(T1).set_from(*loc),
                 };
                 lhs + &rhs
@@ -455,11 +532,11 @@ impl BasicBlockOp {
 
             Div { lhs, rhs, dest } => {
                 let lhs = match lhs {
-                    Immediate(n) => DynamicLocation::from(T0).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
                     Location(loc) => DynamicLocation::from(T0).set_from(*loc),
                 };
                 let rhs = match rhs {
-                    Immediate(n) => DynamicLocation::from(T1).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T1).set_const(*n),
                     Location(loc) => DynamicLocation::from(T1).set_from(*loc),
                 };
                 lhs + &rhs
@@ -471,9 +548,71 @@ impl BasicBlockOp {
                     )
             }
 
+            Xor { lhs, rhs, dest } => {
+                let lhs = match lhs {
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
+                    Location(loc) => DynamicLocation::from(T0).set_from(*loc),
+                };
+                let rhs = match rhs {
+                    Immediate(n) => DynamicLocation::from(T1).set_const(*n),
+                    Location(loc) => DynamicLocation::from(T1).set_from(*loc),
+                };
+                lhs + &rhs
+                    + &DynamicLocation::static_binop(
+                        StaticLocation::bitxor,
+                        *dest,
+                        T0.into(),
+                        T1.into(),
+                    )
+            }
+
+            And { lhs, rhs, dest } => {
+                let lhs = match lhs {
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
+                    Location(loc) => DynamicLocation::from(T0).set_from(*loc),
+                };
+                let rhs = match rhs {
+                    Immediate(n) => DynamicLocation::from(T1).set_const(*n),
+                    Location(loc) => DynamicLocation::from(T1).set_from(*loc),
+                };
+                lhs + &rhs
+                    + &DynamicLocation::static_binop(
+                        StaticLocation::bitand,
+                        *dest,
+                        T0.into(),
+                        T1.into(),
+                    )
+            }
+
+            Not { src, dest } => {
+                let src = match src {
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
+                    Location(loc) => DynamicLocation::from(T0).set_from(*loc),
+                };
+                src + &DynamicLocation::static_unop(StaticLocation::bitnot, *dest, T0.into())
+            }
+
+            Or { lhs, rhs, dest } => {
+                let lhs = match lhs {
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
+                    Location(loc) => DynamicLocation::from(T0).set_from(*loc),
+                };
+                let rhs = match rhs {
+                    Immediate(n) => DynamicLocation::from(T1).set_const(*n),
+                    Location(loc) => DynamicLocation::from(T1).set_from(*loc),
+                };
+                lhs + &rhs
+                    + &DynamicLocation::static_binop(
+                        StaticLocation::bitor,
+                        *dest,
+                        T0.into(),
+                        T1.into(),
+                    )
+            }
+
             Neg { src, dest } => {
                 let src = match src {
-                    Immediate(n) => DynamicLocation::from(T0).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
                     Location(loc) => DynamicLocation::from(T0).set_from(*loc),
                 };
                 src + &DynamicLocation::static_unop(StaticLocation::negate, *dest, T0.into())
@@ -481,11 +620,11 @@ impl BasicBlockOp {
 
             Eq { lhs, rhs, dest } => {
                 let lhs = match lhs {
-                    Immediate(n) => DynamicLocation::from(T0).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
                     Location(loc) => DynamicLocation::from(T0).set_from(*loc),
                 };
                 let rhs = match rhs {
-                    Immediate(n) => DynamicLocation::from(T1).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T1).set_const(*n),
                     Location(loc) => DynamicLocation::from(T1).set_from(*loc),
                 };
                 lhs
@@ -497,11 +636,11 @@ impl BasicBlockOp {
 
             Ne { lhs, rhs, dest } => {
                 let lhs = match lhs {
-                    Immediate(n) => DynamicLocation::from(T0).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T0).set_const(*n),
                     Location(loc) => DynamicLocation::from(T0).set_from(*loc),
                 };
                 let rhs = match rhs {
-                    Immediate(n) => DynamicLocation::from(T1).set_const(*n as u64),
+                    Immediate(n) => DynamicLocation::from(T1).set_const(*n),
                     Location(loc) => DynamicLocation::from(T1).set_from(*loc),
                 };
                 lhs + &rhs
@@ -547,7 +686,14 @@ impl Program {
         self.0.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn parse(source: &str) -> Result<Self, String> {
+        // Make sure the stack, heap, and callstack are initialized so that
+        // they're always allocated in the same place before parsing
+        lazy_static::initialize(&STACK_HEAP_CALL_STACK);
         parse(source)
     }
 
@@ -556,10 +702,28 @@ impl Program {
     }
 
     fn assemble_ops(&self) -> String {
-        self.0.iter().map(|op| op.assemble()).collect()
+        self.0
+            .iter()
+            .map(|op| {
+                trace!("Assembling operation: {:?}", op);
+                op.assemble()
+            })
+            .collect()
     }
 
     pub fn assemble(&self) -> String {
+        trace!("Assembling program with {} operations", self.len());
+
+        // // Precompute labels
+        // for op in &self.0 {
+        //     match op {
+        //         Op::BasicBlock(bb) | Op::Label(_, bb) => {
+        //             add_basic_block(bb.clone());
+        //         }
+        //         _ => {}
+        //     }
+        // }
+
         // Add a while loop while the basic block is not 0
         CURRENT_BASIC_BLOCK.set_const(1)
             + &NEXT_BASIC_BLOCK.set_const(1)
@@ -578,6 +742,41 @@ impl Program {
                                                                                // + &TRASH.putmsg("\n")
             )
     }
+
+    pub fn assemble_with_cell_size(&self, cell_size: u8) -> String {
+        // Set the word size
+        change_bf_cell_size(self.assemble(), cell_size)
+    }
+}
+
+lazy_static! {
+    pub static ref GLOBALS: RwLock<HashMap<Symbol, StaticLocation>> = RwLock::new(HashMap::new());
+}
+
+pub fn declare_global_variable(name: impl AsRef<str>, size: usize) {
+    let name = name.as_ref();
+    let mut globals = GLOBALS.write().unwrap();
+    if globals.contains_key(name) {
+        warn!("Global variable {name} already exists, reusing it");
+        return;
+    }
+    // Allocate a new global variable
+    let loc = global_alloc(size);
+    info!("Declaring global variable {name} with size {size} at {loc}");
+    globals.insert(Symbol::new(name), loc);
+}
+
+pub fn access_global_variable(name: impl AsRef<str>) -> StaticLocation {
+    let name = name.as_ref();
+    let mut globals = GLOBALS.write().unwrap();
+    if let Some(loc) = globals.get(name) {
+        return *loc;
+    }
+    warn!("Global variable {name} does not exist, creating a new one");
+    // Allocate a new global variable
+    let loc = global_alloc(1); // Default size of 1
+    globals.insert(Symbol::new(name), loc);
+    loc
 }
 
 #[derive(Debug, Clone)]
@@ -587,6 +786,7 @@ pub enum Op {
     Quit(usize),
     Jmp(usize, Symbol),
     Call(usize, Symbol),
+    DynCall(usize, DynamicLocation),
     Return(usize),
     JmpIf(usize, DynamicLocation, Symbol),
 }
@@ -606,7 +806,7 @@ impl Op {
                 let next = bb_names
                     .get(label)
                     .map(|bb| bb.number)
-                    .expect(&format!("Unknown basic block {label}"));
+                    .unwrap_or_else(|| panic!("Unknown basic block {label}"));
                 NEXT_BASIC_BLOCK.set_const(next as u64)
             }
 
@@ -619,9 +819,28 @@ impl Op {
                 let next = bb_names
                     .get(label)
                     .map(|bb| bb.number)
-                    .expect(&format!("Unknown basic block {label}"));
+                    .unwrap_or_else(|| panic!("Unknown basic block {label}"));
 
                 push_to_call_stack(NEXT_BASIC_BLOCK) + &NEXT_BASIC_BLOCK.set_const(next as u64)
+                // // Debugging
+                // + &TRASH.putmsg(&format!("Calling basic block {label}\n"))
+                // + &debug_helper(&[CALL_SP])
+            }
+
+            Op::DynCall(_current, register) => {
+                // This will push the next basic block onto the stack,
+                // and set the "next" basic block to the label
+                // todo!()
+
+                // let bb_names = BASIC_BLOCK_NAMES.read().unwrap();
+                // let next = bb_names
+                //     .get(label)
+                //     .map(|bb| bb.number)
+                //     .unwrap_or_else(|| panic!("Unknown basic block {label}"));
+                // let get_register = DynamicLocation::from(T0).set_from(*register);
+
+                push_to_call_stack(NEXT_BASIC_BLOCK)
+                    + &DynamicLocation::from(NEXT_BASIC_BLOCK).set_from(*register)
                 // // Debugging
                 // + &TRASH.putmsg(&format!("Calling basic block {label}\n"))
                 // + &debug_helper(&[CALL_SP])
@@ -640,7 +859,7 @@ impl Op {
                 let next = bb_names
                     .get(label)
                     .map(|bb| bb.number)
-                    .expect(&format!("Unknown basic block {label}"));
+                    .unwrap_or_else(|| panic!("Unknown basic block {label}"));
 
                 DynamicLocation::from(JMP_TEMP).set_from(*location)
                     + &if_stmt(&JMP_TEMP, NEXT_BASIC_BLOCK.set_const(next as u64))
@@ -649,15 +868,22 @@ impl Op {
     }
 
     pub fn assemble(&self) -> String {
+        trace!("Assembling operation: {:#?}", self);
         let number = match self {
             Op::BasicBlock(bb) | Op::Label(_, bb) => bb.number,
             Op::Quit(number)
             | Op::Jmp(number, _)
             | Op::Call(number, _)
             | Op::Return(number)
+            | Op::DynCall(number, _)
             | Op::JmpIf(number, _, _) => *number,
         };
-
+        let name = format!("{:?}", self);
+        let name = if name.len() > 100 {
+            format!("{}...", &name[..97])
+        } else {
+            name
+        };
         CURRENT_BASIC_BLOCK_EQ1.set_const(number as u64)
             + &StaticLocation::equals(
                 CURRENT_BASIC_BLOCK_EQ0,
@@ -666,12 +892,16 @@ impl Op {
             )
             + &if_stmt(
                 &CURRENT_BASIC_BLOCK_EQ0,
-                // TRASH.putmsg(&format!("Executing basic block: {self:?}\n\n"))
-                // + &
+                // TRASH.putmsg(&format!("Executing basic block #{number} {name}\n\n")) + &
                 match self {
                     Op::BasicBlock(bb) => bb.assemble(),
                     Op::Label(_, bb) => bb.assemble(),
-                    Op::Quit(..) | Op::Call(..) | Op::Return(..) | Op::Jmp(..) | Op::JmpIf(..) => {
+                    Op::Quit(..)
+                    | Op::Call(..)
+                    | Op::Return(..)
+                    | Op::Jmp(..)
+                    | Op::JmpIf(..)
+                    | Op::DynCall(..) => {
                         // TRASH.putmsg("Executing jump\n") + &
                         self.goto_next_basic_block()
                     }
@@ -715,230 +945,5 @@ impl BasicBlock {
     pub fn assemble(&self) -> String {
         // Add a check to make sure we're executing the correct basic block
         self.assemble_ops()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tracing::info;
-
-    #[test]
-    fn test_cat_program() {
-        init_logging();
-
-        let source = r#"
-        main:
-            cat:
-                getchar R0
-                R1 eq R0, 0
-                jmp_if R1, end
-                putchar R0
-                jmp cat
-        end:
-            putchar 'B'
-            putchar 'y'
-            putchar 'e'
-            putchar '!'
-            putchar '\n'
-            quit
-        "#;
-        let program = match parse(source) {
-            Ok(program) => program,
-            Err(e) => panic!("Error: {}", e),
-        };
-        assert_eq!(
-            compile_and_run_with_input(program.assemble(), "Hello!\n", 1).unwrap(),
-            "Hello!\nBye!\n"
-        );
-    }
-
-    #[test]
-    fn test_16_bit_program() {
-        init_logging();
-
-        let source = r#"
-        main:
-            putchar 'H'
-            putchar 'i'
-            putchar '!'
-            putchar '\n'
-            call calc_max_int
-            putint R0
-            putchar '\n'
-            quit
-
-        calc_max_int:
-            R0 = 0
-            dec R0
-            ret
-        "#;
-        let program = match parse(source) {
-            Ok(program) => program,
-            Err(e) => panic!("Error: {}", e),
-        };
-
-        compile_and_run(program.assemble(), 1).unwrap();
-    }
-
-    #[test]
-    fn test_math_program() {
-        init_logging();
-
-        let source = r#"
-        main:
-            R0 = 5
-            R1 = 10
-            R2 add R0, R1
-            putint R2
-            putchar '\n'
-        "#;
-        // println!("{:#?}", parse(source));
-        let program = match parse(source) {
-            Ok(program) => program,
-            Err(e) => panic!("Error: {}", e),
-        };
-
-        assert_eq!(
-            compile_and_run_with_input(program.assemble(), "", 1).unwrap(),
-            "15\n"
-        );
-    }
-
-    #[test]
-    fn test_inc_dec_program() {
-        init_logging();
-
-        let source = r#"
-        main:
-            [SP] = 5
-            putint [SP]
-            putchar '\n'
-            dec [SP]
-            putint [SP]
-            putchar '\n'
-        "#;
-
-        let program = match parse(source) {
-            Ok(program) => program,
-            Err(e) => panic!("Error: {}", e),
-        };
-
-        assert_eq!(
-            compile_and_run_with_input(program.assemble(), "", 1).unwrap(),
-            "5\n4\n"
-        );
-    }
-
-    #[test]
-    fn test_call_ret_program() {
-        init_logging();
-
-        let source = r#"
-        main:
-            putchar 'F'
-            putchar 'a'
-            putchar 'c'
-            putchar 't'
-            putchar ' '
-            putchar 'o'
-            putchar 'f'
-            putchar ' '
-            R0 = 5
-            putint R0
-            putchar ':'
-            putchar ' '
-            push R0
-            call fact
-            putint [SP]
-            putchar '\n'
-            quit
-
-        fact:
-            R0 eq [SP], 1
-            jmp_if R0, end
-
-            push [SP]
-            dec [SP]
-            
-            call fact
-            pop R0
-            [SP] mul R0
-            ret
-        end:
-            [SP] = 1
-            ret
-        "#;
-        // println!("{:#?}", parse(source));
-        let program = match parse(source) {
-            Ok(program) => program,
-            Err(e) => panic!("Error: {}", e),
-        };
-
-        // // Write to a file
-        // let mut file = std::fs::File::create("test-assembler.b").unwrap();
-        // use std::io::Write;
-        // file.write_all(program.assemble().as_bytes()).unwrap();
-
-        let output = compile_and_run_with_input(program.assemble(), "", 1).unwrap();
-        info!("Output: {}", output);
-        assert_eq!(output, "Fact of 5: 120\n");
-    }
-
-    #[test]
-    fn test_lea_program() {
-        init_logging();
-
-        let source = r#"
-        main:
-            push '\n'
-            push '?'
-            push '?'
-
-            hex_dump
-            putchar '\n'
-            R0 lea [SP] - 1
-            [R0] = '!'
-            
-            pop R1
-            putchar R1
-
-            pop R1
-            putchar R1
-
-            pop R1
-            putchar R1
-        "#;
-        // println!("{:#?}", parse(source));
-        let program = match parse(source) {
-            Ok(program) => program,
-            Err(e) => panic!("Error: {}", e),
-        };
-
-        compile_and_run_with_input(program.assemble(), "?!\n", 1).unwrap();
-    }
-
-    // fn compile_and_run(filename: &str) {
-    //     let mut cmd = std::process::Command::new("./compile")
-    //         .arg(filename)
-    //         .arg("output.c")
-    //         .spawn()
-    //         .expect("Failed to execute command");
-    //     let output = cmd.wait_with_output().expect("Failed to read stdout");
-    //     assert!(output.status.success(), "Command failed with status: {}", output.status);
-    // }
-
-    #[test]
-    fn test_register_addresses() {
-        println!("{REGISTERS:?}");
-        println!("{REGISTER_COUNT:?}");
-        assert_eq!(NULL, StaticLocation::Address(0));
-        for i in 0..REGISTER_COUNT {
-            let name = register_name(i);
-            let r = register(name);
-            println!("{name} = {r:?}");
-            // assert_eq!(r, StaticLocation::Address(i + 1).strip_name());
-        }
-        assert_eq!(REGISTERS.len(), REGISTER_COUNT);
     }
 }

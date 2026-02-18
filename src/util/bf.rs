@@ -12,8 +12,7 @@ pub fn pad_brainfuck_with_comments(code: String, comment: &str, desired_size: us
     };
 
     let remaining_space = desired_size - original_size;
-    let comment_with_spaces = format!("{}", comment); // Space before comment for readability
-    let comment_size = comment_with_spaces.len();
+    let comment_size = comment.len();
 
     let num_insertions = remaining_space / comment_size;
     if num_insertions == 0 {
@@ -31,7 +30,7 @@ pub fn pad_brainfuck_with_comments(code: String, comment: &str, desired_size: us
     while total_length < desired_size {
         if total_length % interval == 0 && comment_count < num_insertions {
             // Insert a comment at the interval
-            padded_code.push_str(&comment_with_spaces);
+            padded_code.push_str(&comment);
             total_length += comment_size;
             comment_count += 1;
         }
